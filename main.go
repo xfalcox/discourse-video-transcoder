@@ -22,14 +22,33 @@ import (
 const (
 	protocolVersion = "v1"
 	maxTimestampAge = 300
+
+	defaultMaxInputBytes = 8 << 30
+	defaultJobTimeout    = 2 * time.Hour
+	callbackTimeout      = 30 * time.Second
 )
 
+type Config struct {
+	SharedSecret string
+	WorkDir      string
+	MaxWorkers   int
+	// The largest source a job may download.
+	MaxInputBytes int64
+	// How long a job may run once it has a worker.
+	JobTimeout time.Duration
+	// Lets the worker reach loopback and private addresses, as it has to when Discourse
+	// or its file store are on the same network.
+	AllowPrivateNetworks bool
+	// When set, the only hosts the worker may reach.
+	AllowedHosts []string
+}
+
 type Server struct {
-	sharedSecret string
-	workDir      string
-	maxWorkers   int
-	sem          chan struct{}
-	encoders     []string
+	cfg         Config
+	sem         chan struct{}
+	encoders    []string
+	toneMapping bool
+	egress      *egress
 
 	mu   sync.RWMutex
 	jobs map[string]*JobState
@@ -44,17 +63,26 @@ type JobState struct {
 	cancel          context.CancelFunc `json:"-"`
 }
 
-func NewServer(sharedSecret, workDir string, maxWorkers int) *Server {
-	if maxWorkers < 1 {
-		maxWorkers = 2
+func NewServer(cfg Config) *Server {
+	if cfg.MaxWorkers < 1 {
+		cfg.MaxWorkers = 2
+	}
+	if cfg.MaxInputBytes <= 0 {
+		cfg.MaxInputBytes = defaultMaxInputBytes
+	}
+	if cfg.JobTimeout <= 0 {
+		cfg.JobTimeout = defaultJobTimeout
+	}
+	if cfg.WorkDir == "" {
+		cfg.WorkDir = os.TempDir()
 	}
 	return &Server{
-		sharedSecret: sharedSecret,
-		workDir:      workDir,
-		maxWorkers:   maxWorkers,
-		sem:          make(chan struct{}, maxWorkers),
-		encoders:     detectAvailableEncoders(),
-		jobs:         make(map[string]*JobState),
+		cfg:         cfg,
+		sem:         make(chan struct{}, cfg.MaxWorkers),
+		encoders:    detectAvailableEncoders(),
+		toneMapping: detectToneMapping(),
+		egress:      newEgress(cfg.AllowPrivateNetworks, cfg.AllowedHosts),
+		jobs:        make(map[string]*JobState),
 	}
 }
 
@@ -76,7 +104,7 @@ func (s *Server) withAuth(next func(http.ResponseWriter, *http.Request, []byte))
 
 		tsRaw := r.Header.Get("X-Discourse-Video-Timestamp")
 		sig := r.Header.Get("X-Discourse-Video-Signature")
-		if !verifyHMAC(s.sharedSecret, tsRaw, r.Method, r.URL.Path, body, sig, time.Now().Unix()) {
+		if !verifyHMAC(s.cfg.SharedSecret, tsRaw, r.Method, r.URL.Path, body, sig, time.Now().Unix()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
 			return
 		}
@@ -123,8 +151,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, _ []byte) 
 		"ok":               true,
 		"protocol_version": protocolVersion,
 		"encoders":         s.encoders,
+		"hdr_tonemap":      s.toneMapping,
 		"queue_depth":      active,
-		"max_workers":      s.maxWorkers,
+		"max_workers":      s.cfg.MaxWorkers,
 	})
 }
 
@@ -216,23 +245,43 @@ func (s *Server) runJob(ctx context.Context, req JobRequest) {
 		return
 	}
 
-	if err := executeTranscodeJob(ctx, s, req); err != nil {
-		if errors.Is(err, context.Canceled) {
-			return
-		}
-		log.Printf("job %s failed: %v", req.JobID, err)
-		code := "transcode_failed"
-		if errors.Is(err, errAbortedByDiscourse) {
-			code = "aborted"
-		}
-		s.updateJobState(req.JobID, "failed", 0, code, err.Error())
-		if !errors.Is(err, errAbortedByDiscourse) {
-			_ = postCallbackJSON(ctx, req.Callbacks.CompleteURL, req.Callbacks.Token, map[string]any{
-				"state":         "failed",
-				"error_code":    code,
-				"error_message": err.Error(),
-			})
-		}
+	// The clock starts here, so the time a job waited for a worker doesn't count.
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.JobTimeout)
+	defer cancel()
+
+	err := executeTranscodeJob(ctx, s, req)
+	if err == nil || errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
+
+	code := failureCode(ctx, err)
+	log.Printf("job %s failed (%s): %v", req.JobID, code, err)
+	s.updateJobState(req.JobID, "failed", 0, code, err.Error())
+	if code == "aborted" {
+		return
+	}
+
+	// The job's own context may be what ended it.
+	_ = s.postCallbackJSON(context.Background(), req.Callbacks.CompleteURL, req.Callbacks.Token, map[string]any{
+		"state":         "failed",
+		"error_code":    code,
+		"error_message": err.Error(),
+	})
+}
+
+func failureCode(ctx context.Context, err error) string {
+	var failure *jobError
+	switch {
+	case errors.Is(err, errAbortedByDiscourse):
+		return "aborted"
+	case errors.As(err, &failure):
+		return failure.code
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return "timed_out"
+	case errors.Is(err, errEgressDenied):
+		return "destination_not_allowed"
+	default:
+		return "transcode_failed"
 	}
 }
 
@@ -252,10 +301,34 @@ func detectAvailableEncoders() []string {
 	return found
 }
 
+// Tone mapping needs two filters that not every FFmpeg build has.
+func detectToneMapping() bool {
+	out, err := exec.Command("ffmpeg", "-hide_banner", "-filters").Output()
+	if err != nil {
+		return false
+	}
+	text := string(out)
+	return strings.Contains(text, " zscale ") && strings.Contains(text, " tonemap ")
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// envInt reads a positive whole number, and exits on anything else rather than run with
+// a limit the operator didn't mean.
+func envInt(name string, fallback int64) int64 {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		log.Fatalf("%s must be a positive whole number, got %q", name, raw)
+	}
+	return n
 }
 
 func main() {
@@ -267,18 +340,19 @@ func main() {
 	if secret == "" {
 		log.Fatal("TRANSCODER_SHARED_SECRET is required")
 	}
-	workDir := os.Getenv("TRANSCODER_WORK_DIR")
-	if workDir == "" {
-		workDir = os.TempDir()
+	cfg := Config{
+		SharedSecret:         secret,
+		WorkDir:              os.Getenv("TRANSCODER_WORK_DIR"),
+		MaxWorkers:           int(envInt("TRANSCODER_MAX_WORKERS", 2)),
+		MaxInputBytes:        envInt("TRANSCODER_MAX_INPUT_BYTES", defaultMaxInputBytes),
+		JobTimeout:           time.Duration(envInt("TRANSCODER_JOB_TIMEOUT_SECONDS", int64(defaultJobTimeout/time.Second))) * time.Second,
+		AllowPrivateNetworks: os.Getenv("TRANSCODER_ALLOW_PRIVATE_NETWORKS") == "true",
 	}
-	maxWorkers := 2
-	if raw := os.Getenv("TRANSCODER_MAX_WORKERS"); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			maxWorkers = n
-		}
+	if raw := os.Getenv("TRANSCODER_ALLOWED_HOSTS"); raw != "" {
+		cfg.AllowedHosts = strings.Split(raw, ",")
 	}
 
-	srv := NewServer(secret, workDir, maxWorkers)
+	srv := NewServer(cfg)
 	httpServer := &http.Server{
 		Addr:              addr,
 		Handler:           srv.Routes(),
@@ -286,7 +360,10 @@ func main() {
 	}
 
 	log.Printf("discourse video-transcoder (%s) listening on %s (workers=%d, encoders=%v)",
-		protocolVersion, addr, maxWorkers, srv.encoders)
+		protocolVersion, addr, srv.cfg.MaxWorkers, srv.encoders)
+	if !srv.toneMapping {
+		log.Printf("this FFmpeg has no zscale or tonemap filter: HDR sources will have their colors converted but not tone mapped")
+	}
 	if err := httpServer.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
