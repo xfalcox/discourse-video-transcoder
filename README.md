@@ -84,3 +84,7 @@ go test ./...
 ```
 
 The tests transcode short clips that FFmpeg generates, and skip what the local FFmpeg cannot do.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
